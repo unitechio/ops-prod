@@ -1,0 +1,4 @@
+# Chỉ commit file mẫu.
+*
+!.gitignore
+!*.example

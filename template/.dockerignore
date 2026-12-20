@@ -1,0 +1,16 @@
+.git
+.github
+deploy
+docs
+**/node_modules
+**/.next
+**/.turbo
+**/coverage
+**/tsconfig.tsbuildinfo
+**/*.log
+# Secret không bao giờ được vào build context.
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key

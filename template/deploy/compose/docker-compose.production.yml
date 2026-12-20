@@ -1,0 +1,216 @@
+# Stack production dùng chung cho mọi dự án. KHÔNG sửa file này theo từng dự án:
+# tên, cổng, service bật/tắt, giới hạn tài nguyên nằm ở env/stack.env trên server.
+# CD ghi đè file này mỗi lần deploy.
+#
+# Service nào chạy do COMPOSE_PROFILES quyết định:
+#   api, web, admin, postgres, redis, minio : từng service
+#   api-lb, web-lb                          : thêm bản sao thứ hai (api-2, web-2) để cân bằng tải
+name: ${PROJECT:?PROJECT is required}-production
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+x-hardening: &hardening
+  restart: unless-stopped
+  logging: *logging
+  stop_grace_period: 30s
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  pids_limit: 512
+
+x-api: &api
+  <<: *hardening
+  image: ${API_IMAGE:?API_IMAGE is required}
+  mem_limit: ${API_MEM_LIMIT:-768m}
+  cpus: ${API_CPUS:-1.5}
+  ulimits:
+    nofile: { soft: 65536, hard: 65536 }
+  env_file: [../env/api.env]
+  environment:
+    DB_HOST: ${DB_HOST:-postgres}
+    REDIS_HOST: ${REDIS_HOST:-redis}
+  volumes:
+    - api_uploads:/app/uploads
+  # required: false => bỏ qua khi DB/Redis nằm ở máy khác (tắt profile postgres/redis).
+  depends_on:
+    postgres: { condition: service_healthy, required: false }
+    redis: { condition: service_healthy, required: false }
+    minio: { condition: service_healthy, required: false }
+
+x-web: &web
+  <<: *hardening
+  image: ${WEB_IMAGE:?WEB_IMAGE is required}
+  mem_limit: ${WEB_MEM_LIMIT:-768m}
+  cpus: ${WEB_CPUS:-1.5}
+  env_file: [../env/web.env]
+  environment:
+    NODE_OPTIONS: --max-old-space-size=${WEB_HEAP_MB:-512}
+  depends_on:
+    api: { condition: service_healthy, required: false }
+
+# Health check của api/web/admin nằm trong Dockerfile tương ứng.
+services:
+  api:
+    <<: *api
+    profiles: [api]
+    container_name: ${PROJECT}-api
+    ports: ["${BIND_ADDR:-127.0.0.1}:${API_PORT:-18080}:${API_CONTAINER_PORT:-8080}"]
+    networks: [app]
+
+  api-2:
+    <<: *api
+    profiles: [api-lb]
+    container_name: ${PROJECT}-api-2
+    ports: ["${BIND_ADDR:-127.0.0.1}:${API_2_PORT:-18180}:${API_CONTAINER_PORT:-8080}"]
+    networks:
+      app:
+        aliases: [api] # web/admin gọi http://api:8080 sẽ được chia cho cả hai bản
+
+  web:
+    <<: *web
+    profiles: [web]
+    container_name: ${PROJECT}-web
+    ports: ["${BIND_ADDR:-127.0.0.1}:${WEB_PORT:-13000}:3000"]
+    networks: [app]
+
+  web-2:
+    <<: *web
+    profiles: [web-lb]
+    container_name: ${PROJECT}-web-2
+    ports: ["${BIND_ADDR:-127.0.0.1}:${WEB_2_PORT:-13100}:3000"]
+    networks:
+      app:
+        aliases: [web]
+
+  admin:
+    <<: *hardening
+    profiles: [admin]
+    image: ${ADMIN_IMAGE:?ADMIN_IMAGE is required}
+    container_name: ${PROJECT}-admin
+    mem_limit: ${ADMIN_MEM_LIMIT:-512m}
+    cpus: ${ADMIN_CPUS:-1.0}
+    env_file: [../env/admin.env]
+    environment:
+      NODE_OPTIONS: --max-old-space-size=${ADMIN_HEAP_MB:-384}
+    depends_on:
+      api: { condition: service_healthy, required: false }
+    ports: ["${BIND_ADDR:-127.0.0.1}:${ADMIN_PORT:-13001}:3001"]
+    networks: [app]
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: [postgres]
+    container_name: ${PROJECT}-postgres
+    restart: unless-stopped
+    logging: *logging
+    stop_grace_period: 60s
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${PG_MEM_LIMIT:-1g}
+    cpus: ${PG_CPUS:-1.5}
+    shm_size: 256m
+    # Mặc định cho container 1 GB. Quy tắc: shared_buffers = 25% RAM, effective_cache_size = 75%.
+    # max_connections phải lớn hơn DB_MAX_OPEN_CONNS x số bản api, cộng ~10 cho backup/psql.
+    command:
+      - postgres
+      - -c
+      - max_connections=${PG_MAX_CONNECTIONS:-60}
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-256MB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-768MB}
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - wal_buffers=8MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - idle_in_transaction_session_timeout=60s
+      - -c
+      - log_min_duration_statement=1000
+    env_file: [../env/postgres.env]
+    ports: ["${DATA_BIND_ADDR:-127.0.0.1}:${POSTGRES_PORT:-15432}:5432"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # -h 127.0.0.1: lúc initdb, Postgres tạm chỉ nghe Unix socket; không được báo healthy sớm.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks: [app]
+
+  redis:
+    image: redis:8-alpine
+    profiles: [redis]
+    container_name: ${PROJECT}-redis
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${REDIS_MEM_LIMIT:-256m}
+    cpus: ${REDIS_CPUS:-0.5}
+    env_file: [../env/redis.env]
+    command:
+      - /bin/sh
+      - -c
+      - exec redis-server --appendonly yes --maxmemory ${REDIS_MAXMEMORY:-192mb} --maxmemory-policy volatile-lru --requirepass "$${REDIS_PASSWORD}"
+    ports: ["${DATA_BIND_ADDR:-127.0.0.1}:${REDIS_PORT:-16379}:6379"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [app]
+
+  # Image nạp từ file deploy/minio/*.tar.gz (Docker Hub/Quay không còn image). Xem deploy/docs/11-minio.md.
+  minio:
+    <<: *hardening
+    profiles: [minio]
+    image: ${MINIO_IMAGE:-minio-chua-duoc-deploy}
+    container_name: ${PROJECT}-minio
+    stop_grace_period: 60s
+    mem_limit: ${MINIO_MEM_LIMIT:-1g}
+    cpus: ${MINIO_CPUS:-1.0}
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    env_file: [../env/minio.env]
+    environment:
+      MC_CONFIG_DIR: /tmp/.mc
+      MINIO_UPDATE: "off"
+    command: ["server", "/data", "--console-address", ":9001"]
+    ports:
+      - "${DATA_BIND_ADDR:-127.0.0.1}:${MINIO_PORT:-19000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-19001}:9001" # console: chỉ vào qua SSH tunnel
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks: [app]
+
+volumes:
+  api_uploads:
+    name: ${PROJECT}-api-uploads
+  postgres_data:
+    name: ${PROJECT}-postgres-data
+  redis_data:
+    name: ${PROJECT}-redis-data
+
+  minio_data:
+    name: ${PROJECT}-minio-data
+
+networks:
+  app:
+    name: ${PROJECT}-network
+    driver: bridge

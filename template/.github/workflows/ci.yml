@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Repository variable DEPLOY_SERVICES chọn service của dự án, ví dụ: api web admin
+jobs:
+  frontend:
+    if: contains(vars.DEPLOY_SERVICES || 'api web admin', 'web') || contains(vars.DEPLOY_SERVICES || 'api web admin', 'admin')
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_SERVICES: ${{ vars.DEPLOY_SERVICES || 'api web admin' }}
+      NEXT_PUBLIC_SITE_URL: ${{ vars.PROD_WEB_SITE_URL || 'https://example.com' }}
+      NEXT_PUBLIC_MEDIA_URL: ${{ vars.PROD_MEDIA_URL || 'https://images.example.com' }}
+      API_BASE_URL: http://127.0.0.1:8080
+      REVALIDATE_SECRET: ci-build-secret
+      SKIP_API_FETCH: 'true'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - name: Build
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for app in ${DEPLOY_SERVICES}; do
+            if [[ "${app}" != api ]]; then pnpm --filter "${app}" build; fi
+          done
+
+  api:
+    if: contains(vars.DEPLOY_SERVICES || 'api web admin', 'api')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ vars.API_DIR || 'apps/api' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ vars.API_DIR || 'apps/api' }}/go.mod
+          cache-dependency-path: ${{ vars.API_DIR || 'apps/api' }}/go.sum
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go build ./...
+      # Lỗ hổng đã biết trong dependency mà code thật sự gọi tới. Chỉ cảnh báo, không chặn merge.
+      - name: govulncheck
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  deploy-assets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check deploy scripts and compose file
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in deploy/scripts/*.sh deploy/server/*.sh; do bash -n "$f"; done
+          shellcheck -S warning -e SC1090,SC1091 deploy/scripts/*.sh deploy/server/*.sh
+          for f in deploy/env/*.env.example; do cp "$f" "${f%.example}"; done
+          API_IMAGE=x WEB_IMAGE=x ADMIN_IMAGE=x \
+            docker compose --env-file deploy/env/stack.env -f deploy/compose/docker-compose.production.yml config --quiet

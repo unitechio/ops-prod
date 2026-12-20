@@ -1,0 +1,61 @@
+# VM2 (oracle-a1-free-2, 10.0.0.63): chi co agent, khong mo port inbound nao.
+# Ca 2 agent deu tu ket noi ra VM1 qua private IP.
+name: monitoring-agent
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  beszel-agent:
+    image: henrygd/beszel-agent:0.21.2
+    container_name: beszel-agent
+    restart: unless-stopped
+    network_mode: host
+    logging: *default-logging
+    volumes:
+      - ./data/beszel-agent:/var/lib/beszel-agent
+      - ./data/beszel_socket:/beszel_socket
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      # Unix socket + DISABLE_SSH: agent khong listen TCP 45876 tren host.
+      LISTEN: /beszel_socket/beszel.sock
+      HUB_URL: http://${VM1_PRIVATE_IP:?VM1_PRIVATE_IP chua set trong .env}:8090
+      KEY: ${BESZEL_KEY:?BESZEL_KEY chua set trong .env}
+      TOKEN: ${BESZEL_TOKEN:?BESZEL_TOKEN chua set trong .env}
+      DISABLE_SSH: "true"
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+  arcane-agent:
+    image: ghcr.io/getarcaneapp/agent:v3.3.1
+    container_name: arcane-agent
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Bat buoc persistent: agent luu agent key (da ma hoa) o day sau khi enroll.
+      # Mat volume nay = phai re-enroll lai tu dau.
+      - ./data/arcane-agent:/app/data
+      - /opt/docker:/opt/docker
+    environment:
+      ARCANE_AGENT: "true"
+      ARCANE_AGENT_TRANSPORT: auto
+      ARCANE_AGENT_TOKEN: ${ARCANE_AGENT_TOKEN:?ARCANE_AGENT_TOKEN chua set trong .env}
+      ARCANE_MANAGER_API_URL: http://${VM1_PRIVATE_IP:?VM1_PRIVATE_IP chua set trong .env}:3552
+      ARCANE_PROJECTS_DIRECTORY: /opt/docker
+      TZ: Asia/Ho_Chi_Minh
+    healthcheck:
+      test: ["CMD", "./arcane-agent", "health", "--timeout", "2s"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 256M

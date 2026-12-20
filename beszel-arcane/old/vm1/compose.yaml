@@ -1,0 +1,93 @@
+# VM1 (oracle-a1-free, 10.0.0.249): Beszel Hub + Arcane Manager + Beszel Agent (local)
+# UI chi bind loopback + private IP cua VCN, KHONG bind public IP.
+# Truy cap UI qua SSH tunnel (xem README.md).
+name: monitoring
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  beszel:
+    image: henrygd/beszel:0.21.2
+    container_name: beszel
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      APP_URL: http://localhost:8090
+      # Agent tu ket noi ra hub qua WebSocket, hub khong dial SSH vao agent.
+      DISABLE_SSH: "true"
+    ports:
+      - "127.0.0.1:8090:8090"
+      - "${VM1_PRIVATE_IP:?VM1_PRIVATE_IP chua set trong .env}:8090:8090"
+    volumes:
+      - ./data/beszel:/beszel_data
+      - ./data/beszel_socket:/beszel_socket
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  arcane:
+    image: ghcr.io/getarcaneapp/manager:v3.3.1
+    container_name: arcane
+    restart: unless-stopped
+    cgroup: host
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:3552:3552"
+      - "${VM1_PRIVATE_IP:?VM1_PRIVATE_IP chua set trong .env}:3552:3552"
+    volumes:
+      # docker.sock = quyen tuong duong root tren host. Day la ly do
+      # port 3552 tuyet doi khong duoc mo ra internet.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data/arcane:/app/data
+      - /opt/docker:/opt/docker
+    environment:
+      ARCANE_APP_URL: http://localhost:3552
+      # URL agent VM2 dung de ket noi ve manager qua private IP.
+      # Phai set truoc khi tao enrollment token trong UI.
+      ARCANE_AGENT_URL: http://${VM1_PRIVATE_IP:?VM1_PRIVATE_IP chua set trong .env}:3552
+      ARCANE_ENCRYPTION_KEY: ${ARCANE_ENCRYPTION_KEY:?ARCANE_ENCRYPTION_KEY chua set trong .env - chay ./install.sh de tu sinh}
+      ARCANE_PROJECTS_DIRECTORY: /opt/docker
+      ARCANE_ANALYTICS_ENABLED: "false"
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: Asia/Ho_Chi_Minh
+    healthcheck:
+      test: ["CMD", "./arcane", "health", "--timeout", "2s"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # Agent monitor chinh VM1. Chi start sau khi da Add System trong Beszel
+  # va dien BESZEL_KEY / BESZEL_TOKEN vao .env (profile "agent").
+  beszel-agent:
+    image: henrygd/beszel-agent:0.21.2
+    container_name: beszel-agent
+    restart: unless-stopped
+    profiles: ["agent"]
+    network_mode: host
+    logging: *default-logging
+    volumes:
+      - ./data/beszel-agent:/var/lib/beszel-agent
+      - ./data/beszel_socket:/beszel_socket
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      # Unix socket thay cho TCP 45876: khong mo port nao tren host.
+      LISTEN: /beszel_socket/beszel.sock
+      HUB_URL: http://localhost:8090
+      KEY: ${BESZEL_KEY:?BESZEL_KEY chua set trong .env}
+      TOKEN: ${BESZEL_TOKEN:?BESZEL_TOKEN chua set trong .env}
+      DISABLE_SSH: "true"
+    deploy:
+      resources:
+        limits:
+          memory: 128M

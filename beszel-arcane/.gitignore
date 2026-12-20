@@ -1,0 +1,4 @@
+.env
+data/
+initial-admin-password
+backup-*.tgz

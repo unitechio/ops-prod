@@ -1,0 +1,14 @@
+# Secret không bao giờ được commit.
+*.key
+*.pem
+*.p12
+id_rsa*
+id_ed25519*
+.env
+*.env
+!*.env.example
+initial-admin-password
+backup-*.tgz
+monitoring-*.tgz
+*.dump
+data/

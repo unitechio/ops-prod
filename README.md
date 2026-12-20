@@ -5,6 +5,7 @@ Rút ra từ hệ thống deploy của `hahome-latest`, tham số hoá để dù
 ```text
 bootstrap.sh   chạy trên VM mới tinh: cài mọi thứ máy cần, siết bảo mật, đổi cổng SSH. Mỗi VM một lần
 init.sh        chạy trên máy dev: đưa bộ deploy vào một dự án. Mỗi dự án một lần
+beszel-arcane/ bootstrap riêng cho monitoring: một VM quản lý, các VM khác chạy agent
 template/      Dockerfile, workflow CI/CD, compose, env mẫu, script server, image MinIO
 docs/          hướng dẫn theo đúng thứ tự thực hiện
 ```
@@ -52,6 +53,7 @@ Hằng ngày: `bash /opt/shop/scripts/ops.sh status | health | logs api | load |
 | [09](docs/09-bao-mat.md) | Bảo mật |
 | [10](docs/10-checklist-go-live.md) | Checklist go-live |
 | [11](docs/11-minio.md) | MinIO |
+| [Monitoring](beszel-arcane/README.md) | Beszel + Arcane |
 
 ## Cập nhật template
 

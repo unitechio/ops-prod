@@ -1,0 +1,197 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: SHA đầy đủ (40 ký tự) của commit đã từng build, để deploy lại hoặc rollback
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  prepare:
+    # Chỉ nhận CI do PUSH vào main của chính repo này. Thiếu hai điều kiện event/head_repository,
+    # một PR từ fork có nhánh tên "main" cũng kích hoạt được deploy.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      prefix: ${{ steps.meta.outputs.prefix }}
+      services: ${{ steps.meta.outputs.services }}
+    steps:
+      - id: meta
+        shell: bash
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.image_tag || github.event.workflow_run.head_sha }}
+          SERVICES: ${{ vars.DEPLOY_SERVICES || 'api web admin' }}
+        run: |
+          set -Eeuo pipefail
+          [[ "${TAG}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::image_tag phải là SHA đầy đủ 40 ký tự"; exit 1; }
+          for s in ${SERVICES}; do
+            [[ "$s" =~ ^(api|web|admin)$ ]] || { echo "::error::DEPLOY_SERVICES không hợp lệ: $s"; exit 1; }
+          done
+          {
+            echo "tag=${TAG}"
+            echo "prefix=${REGISTRY}/${GITHUB_REPOSITORY,,}"
+            echo "services=$(jq -cn --arg s "${SERVICES}" '$s | split(" ") | map(select(. != ""))')"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    if: github.event_name == 'workflow_run'
+    needs: prepare
+    # VPS ARM (Oracle Ampere): BUILD_RUNNER=ubuntu-24.04-arm, BUILD_PLATFORM=linux/arm64
+    runs-on: ${{ vars.BUILD_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        service: ${{ fromJSON(needs.prepare.outputs.services) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+
+      - name: Check build variables
+        shell: bash
+        env:
+          SERVICE: ${{ matrix.service }}
+          PROD_WEB_SITE_URL: ${{ vars.PROD_WEB_SITE_URL }}
+          PROD_PUBLIC_API_BASE_URL: ${{ vars.PROD_PUBLIC_API_BASE_URL }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "${SERVICE}" == api ]]; then exit 0; fi
+          for key in PROD_WEB_SITE_URL PROD_PUBLIC_API_BASE_URL; do
+            [[ -n "${!key}" ]] || { echo "::error::Thiếu repository variable ${key}"; exit 1; }
+          done
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.service }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.service == 'api' && './Dockerfile.api' || './Dockerfile.next' }}
+          platforms: ${{ vars.BUILD_PLATFORM || 'linux/amd64' }}
+          push: true
+          tags: |
+            ${{ needs.prepare.outputs.prefix }}-${{ matrix.service }}:${{ needs.prepare.outputs.tag }}
+            ${{ needs.prepare.outputs.prefix }}-${{ matrix.service }}:latest
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          build-args: |
+            ${{ matrix.service == 'api' && format('API_DIR={0}', vars.API_DIR || 'apps/api') || format('APP={0}', matrix.service) }}
+            ${{ matrix.service == 'api' && format('MAIN_PKG={0}', vars.API_MAIN_PKG || './cmd/server') || format('PORT={0}', matrix.service == 'admin' && '3001' || '3000') }}
+            ${{ matrix.service != 'api' && format('NEXT_PUBLIC_SITE_URL={0}', vars.PROD_WEB_SITE_URL) || '' }}
+            ${{ matrix.service != 'api' && format('NEXT_PUBLIC_API_BASE_URL={0}', vars.PROD_PUBLIC_API_BASE_URL) || '' }}
+            ${{ matrix.service != 'api' && format('NEXT_PUBLIC_MEDIA_URL={0}', vars.PROD_MEDIA_URL) || '' }}
+            ${{ matrix.service != 'api' && format('NEXT_PUBLIC_TURNSTILE_SITE_KEY={0}', vars.PROD_TURNSTILE_SITE_KEY) || '' }}
+            ${{ matrix.service != 'api' && format('API_BASE_URL={0}', vars.PROD_PUBLIC_API_BASE_URL) || '' }}
+            ${{ matrix.service != 'api' && format('SKIP_API_FETCH={0}', vars.WEB_BUILD_SKIP_API_FETCH || 'true') || '' }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    # Bỏ qua build khi chạy tay; còn lại build phải thành công.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.build.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    environment: production
+    # Đặt ở job, không ở workflow: lần chạy bị bỏ qua (CI của PR) không được huỷ deploy đang chờ.
+    concurrency:
+      group: production-deployment
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      # Nhiều VPS: các IP cách nhau bằng dấu cách, deploy lần lượt; máy có Postgres đứng đầu.
+      PROD_HOST: ${{ secrets.PROD_HOST }}
+      PROD_USER: ${{ secrets.PROD_USER }}
+      PROD_SSH_PORT: ${{ secrets.PROD_SSH_PORT || '22' }}
+      PROD_DEPLOY_PATH: ${{ vars.PROD_DEPLOY_PATH }}
+      PREFIX: ${{ needs.prepare.outputs.prefix }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Chạy tay: dùng script deploy mới nhất với image cũ.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || needs.prepare.outputs.tag }}
+          persist-credentials: false
+
+      - name: Configure SSH
+        shell: bash
+        env:
+          PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
+          PROD_KNOWN_HOSTS: ${{ secrets.PROD_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          for key in PROD_HOST PROD_USER PROD_DEPLOY_PATH PROD_SSH_KEY PROD_KNOWN_HOSTS; do
+            [[ -n "${!key}" ]] || { echo "::error::Thiếu ${key} trong environment production"; exit 1; }
+          done
+          [[ "${PROD_DEPLOY_PATH}" =~ ^/opt/[a-z][a-z0-9-]*$ ]] || { echo "::error::PROD_DEPLOY_PATH phải có dạng /opt/<project>"; exit 1; }
+          install -d -m 700 ~/.ssh
+          (umask 077; printf '%s\n' "${PROD_SSH_KEY}" | tr -d '\r' > ~/.ssh/id_ed25519)
+          printf '%s\n' "${PROD_KNOWN_HOSTS}" | tr -d '\r' > ~/.ssh/known_hosts
+
+      - name: Deploy
+        shell: bash
+        env:
+          # Token ngắn hạn của lần chạy này; chỉ cần PAT (GHCR_PULL_TOKEN) nếu package thuộc repo khác.
+          REGISTRY_USER: ${{ secrets.GHCR_PULL_USERNAME || github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GHCR_PULL_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          user="$(tr -d '[:space:]' <<< "${REGISTRY_USER}")"
+          dirs=(compose scripts server)
+          for d in docs minio; do if [[ -d "deploy/$d" ]]; then dirs+=("$d"); fi; done
+          for host in ${PROD_HOST}; do
+            remote=(ssh -p "${PROD_SSH_PORT}" -o ServerAliveInterval=30 "${PROD_USER}@${host}")
+            echo "::group::Sync"
+            (cd deploy && tar -czf - --exclude='minio/*.tar.gz' "${dirs[@]}" env/*.example) |
+              "${remote[@]}" "tar -xzf - -C '${PROD_DEPLOY_PATH}'"
+            # File image MinIO nặng: chỉ gửi khi server dùng MinIO và chưa có đúng file đó.
+            for archive in deploy/minio/*.tar.gz; do
+              [[ -f "${archive}" ]] || continue
+              target="${PROD_DEPLOY_PATH}/minio/$(basename "${archive}")"
+              sum="$(sha256sum "${archive}" | cut -d' ' -f1)"
+              if "${remote[@]}" "grep -qE '^COMPOSE_PROFILES=.*minio' '${PROD_DEPLOY_PATH}/env/stack.env' && ! echo '${sum}  ${target}' | sha256sum -c --status 2>/dev/null"; then
+                "${remote[@]}" "cat > '${target}.partial' && mv '${target}.partial' '${target}'" < "${archive}"
+              fi
+            done
+            echo "::endgroup::"
+            # Token đi qua stdin, không nằm trên command line của VPS.
+            tr -d '[:space:]' <<< "${REGISTRY_TOKEN}" |
+              "${remote[@]}" "bash '${PROD_DEPLOY_PATH}/scripts/deploy.sh' '${PREFIX}' '${TAG}' '${user}'"
+          done
+
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## Production: ${STATUS}"
+            echo "- Image: \`${PREFIX}-*:${TAG}\`"
+            echo "- Rollback: Actions → CD → Run workflow với SHA của bản trước"
+          } >> "$GITHUB_STEP_SUMMARY"

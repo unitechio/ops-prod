@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.7
+# Next.js (output: 'standalone') trong pnpm monorepo. Một file cho cả web và admin:
+#   docker build -f Dockerfile.next --build-arg APP=web   .
+#   docker build -f Dockerfile.next --build-arg APP=admin --build-arg PORT=3001 .
+# App phải nằm ở apps/<APP> và có "name": "<APP>" trong package.json.
+
+FROM node:22-bookworm-slim AS deps
+ENV PNPM_HOME=/pnpm
+ENV PATH=$PNPM_HOME:$PATH
+RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
+WORKDIR /workspace
+# Tải package chỉ dựa vào lockfile: layer này dùng lại được tới khi lockfile đổi.
+COPY pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN pnpm fetch
+
+FROM deps AS build
+ARG APP=web
+COPY package.json tsconfig.jso[n] ./
+COPY packages/ packages/
+COPY apps/${APP}/ apps/${APP}/
+RUN pnpm install --frozen-lockfile --offline
+
+# Biến public, được đóng vào image. Không đưa secret thật vào đây.
+ARG NEXT_PUBLIC_SITE_URL
+ARG NEXT_PUBLIC_API_BASE_URL
+ARG NEXT_PUBLIC_MEDIA_URL
+ARG NEXT_PUBLIC_TURNSTILE_SITE_KEY
+ARG API_BASE_URL
+ARG SKIP_API_FETCH=true
+ENV NEXT_TELEMETRY_DISABLED=1 \
+    NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL} \
+    NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL} \
+    NEXT_PUBLIC_MEDIA_URL=${NEXT_PUBLIC_MEDIA_URL} \
+    NEXT_PUBLIC_TURNSTILE_SITE_KEY=${NEXT_PUBLIC_TURNSTILE_SITE_KEY} \
+    API_BASE_URL=${API_BASE_URL} \
+    SKIP_API_FETCH=${SKIP_API_FETCH}
+# REVALIDATE_SECRET giả chỉ để qua bước kiểm tra lúc build; giá trị thật đọc từ web.env.
+RUN REVALIDATE_SECRET=build-only-revalidate-secret pnpm --filter "${APP}" build \
+    && mkdir -p "apps/${APP}/public"
+
+FROM node:22-bookworm-slim AS runner
+ARG APP=web
+ARG PORT=3000
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1 \
+    HOSTNAME=0.0.0.0 \
+    PORT=${PORT} \
+    APP=${APP}
+WORKDIR /app
+COPY --from=build --chown=node:node /workspace/apps/${APP}/.next/standalone ./
+COPY --from=build --chown=node:node /workspace/apps/${APP}/.next/static ./apps/${APP}/.next/static
+COPY --from=build --chown=node:node /workspace/apps/${APP}/public ./apps/${APP}/public
+
+USER node
+EXPOSE ${PORT}
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --start-interval=2s --retries=5 CMD ["node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+CMD ["sh", "-c", "exec node apps/$APP/server.js"]

@@ -1,0 +1,5 @@
+# Script shell phải giữ LF, kể cả khi checkout trên Windows.
+*.sh text eol=lf
+Makefile text eol=lf
+*.env.example text eol=lf
+*.tar.gz binary
